@@ -10,6 +10,7 @@ from dataclasses import replace
 import engine
 import model
 import winutil
+from accounts import retry_with_account
 
 AUTO_RETRIES = 2          # extra passes over the failed items of a playlist, so each one is tried 3 times in all
 HISTORY_MAX = 500
@@ -38,6 +39,7 @@ class Job:
         self.options = dict(spec["options"])
         self.summary = spec.get("summary") or ""
         self.info_file = spec.get("info_file")
+        self.needs_login = bool(spec.get("needs_login"))   # the analysis already needed the account: go straight to it, no wasted anonymous attempt
         self.total = int(spec.get("playlist_total") or 0)
         self.entry_titles = {int(k): v for k, v in (spec.get("entry_titles") or {}).items()}
         self.merge_into = merge_into          # history entry that a "retry failed items" run updates
@@ -55,8 +57,9 @@ class Job:
 
 
 class Manager:
-    def __init__(self, prefs):
+    def __init__(self, prefs, accounts=None):
         self.prefs = prefs
+        self.accounts = accounts
         self._lock = threading.RLock()
         self._queue = []
         self._history = []
@@ -156,7 +159,7 @@ class Manager:
         # A cut (trim or GIF) is made in a private folder first: if the full video is already in the save folder,
         # yt-dlp would reuse that file and ignore the cut. The result is moved into place afterwards.
         work = engine.data_dir() / "work" / job.id if (o.trim or o.mode == "gif") else None
-        res = engine.run_download(job.url, o, str(work) if work else out_dir, on_progress, on_proc, job.info_file)
+        res = self._run_once(job, o, str(work) if work else out_dir, on_progress, on_proc, job.info_file)
         if work:
             for f in res["files"]:
                 f["path"] = _move_into(f["path"], str(work), out_dir)
@@ -173,7 +176,7 @@ class Manager:
             attempt += 1
             job.phase = f"Retrying {len(failed)} failed item{'s' if len(failed) != 1 else ''}… (attempt {attempt + 1} of {AUTO_RETRIES + 1})"
             job.progress = None
-            again = engine.run_download(job.url, replace(o, items=failed), out_dir, on_progress, on_proc)
+            again = self._run_once(job, replace(o, items=failed), out_dir, on_progress, on_proc)
             for f in again["files"]:
                 files[f["path"]] = f
             errors.update(again["errors"])
@@ -184,12 +187,42 @@ class Manager:
         if not files:
             if o.playlist and not selection and not res["tail"]:
                 return {"error": "Download failed"}
-            return {"error": model.friendly_error(res["tail"])}
+            return {"error": self._why(job, res)}
         if not o.playlist and res["code"] != 0:
-            return {"error": model.friendly_error(res["tail"])}
+            return {"error": self._why(job, res)}
         return {"files": list(files.values()), "failed": [
             {"index": i, "title": job.entry_titles.get(i) or f"Item {i}", "reason": errors.get(i) or "Download failed"} for i in failed],
             "attempts": attempt + 1}
+
+    def _run_once(self, job, o, out_dir, on_progress, on_proc, info_file=None):
+        """One yt-dlp run. Without the account first; only a login-wall failure with an account saved repeats it once with the account.
+        A job whose analysis already needed the account goes straight to it. `res["session"]` says whether the account was used."""
+        acc = self.accounts
+
+        def go(session):
+            ck = acc.temp_cookies(job.url) if session and acc else None
+            try:
+                r = engine.run_download(job.url, o, out_dir, on_progress, on_proc, None if session else info_file, **({"cookies": ck} if ck else {}))
+            finally:
+                if ck:
+                    ck.unlink(missing_ok=True)
+            r["session"] = bool(ck)
+            if ck:
+                acc.note_failure(job.url, r["tail"], True)      # marks a dead session
+            return r
+        if not acc or not acc.has(job.url):
+            return dict(go(False), session=False)
+        if job.needs_login:
+            return go(True)
+        res = go(False)
+        if res["code"] != 0 and not res["files"] and not job.cancelled and retry_with_account(res["tail"], True):
+            job.needs_login = True
+            return go(True)
+        return res
+
+    def _why(self, job, res):
+        """A failed run in plain words; login problems say which one (no account / account can't see it / session expired)."""
+        return (self.accounts.explain(job.url, res["tail"], res.get("session", False)) if self.accounts else None) or model.friendly_error(res["tail"])
 
     def _finish(self, job, result):
         saved = [{"path": f["path"], "name": os.path.basename(f["path"]), "size": os.path.getsize(f["path"]) if os.path.exists(f["path"]) else 0}

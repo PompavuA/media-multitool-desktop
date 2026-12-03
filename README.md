@@ -43,7 +43,21 @@ https://github.com/user-attachments/assets/1d71e69f-5829-4902-98d6-cfc343f99f4f
 - **A queue that runs several downloads at the same time** (1 to 6), with history, Show in Explorer, Open link again and Delete (to the Recycle Bin).
 - **Settings**: save folders, subtitle defaults, speed limit, retries, proxy, IPv4, Stable or Nightly yt-dlp, and the day/night switch.
 - **Info**: tool versions, *Update now*, and a searchable list of every supported site.
-- **New versions**: when a release with new features is published on GitHub, a small card says so, with a button to the release page. Small fixes do not trigger it. Switch it off in Settings ("Check for new versions").
+- **Accounts** (Instagram): for posts that only open when you are signed in. See [Accounts](#accounts-instagram) below.
+- **Update notices**: Info shows the installed version, with *View releases on GitHub* (it becomes *Download x.y* and a red dot appears on Info when a newer release exists). Switch the check off in Settings ("Notify about new versions").
+
+## Accounts (Instagram)
+
+Some posts (age-restricted reels, for example) only open when you are signed in. **Settings, Accounts** connects one account per service (Instagram for now): either *Add account* (a separate window on instagram.com's own login page, which closes by itself once you are in) or *Import cookies instead* (a cookies.txt exported from your browser). To change account, *Sign out and delete* and add it again.
+
+- **Ban risk.** Services like Instagram can ban or restrict an account that downloads too many videos. If you plan to download a lot, use a spare account. The app asks you to confirm this the first time you open Accounts. If an account is banned or restricted, the authors are not liable.
+- **The account is a last resort.** Every Instagram link is tried without it first. Only if that fails because the post needs a login is it tried once with your account (and a link that needed it goes straight to it from then on). Other sites never get your cookies.
+- **Where it is kept.** The session cookies are encrypted with Windows DPAPI for your Windows user, in the app's data folder, and are never logged or shown. yt-dlp gets a temporary copy for one run, deleted straight after. Your password goes to Instagram, not to this app.
+- Wrong password? Instagram shows a captcha and then a logged-out page; if you close the sign-in window without a login, the app says so.
+
+## Update notices
+
+On start, at most once every 12 hours, the app asks GitHub for the latest release of this repository (no account, nothing else is sent) and ignores any failure. If it is newer than the installed version, Info gets a red dot and its button reads *Download x.y*. A final release counts as newer than its own `-test` build; test builds never count as an update. Turn it off in Settings ("Notify about new versions"); the Info button still opens the releases page.
 
 ## Run it from source
 
@@ -99,7 +113,8 @@ The last command serves the UI and the same API over `http://127.0.0.1:5190/` (t
 |---|---|
 | `src/app.py` | The window, the API the page calls, the dev server |
 | `src/model.py` | Choices to yt-dlp arguments, progress parsing, playlist bookkeeping (pure, tested) |
-| `src/engine.py` | Finds and downloads the tools, reads a link, runs one download |
+| `src/engine.py` | Finds and downloads the tools, reads a link, runs one download, checks GitHub for a new release |
+| `src/accounts.py` | Signed-in accounts: cookies.txt, DPAPI storage, the login-wall rules (pure parts tested) |
 | `src/jobs.py` | The queue: concurrency, playlist retries, history |
 | `src/prefs.py`, `src/winutil.py` | Saved settings; clipboard, Recycle Bin, Explorer, notifications |
 | `ui/` | The interface. `model.js` holds the format and size logic (tested). `ui/img` holds the few logo files the app uses |
@@ -114,15 +129,7 @@ The last command serves the UI and the same API over `http://127.0.0.1:5190/` (t
 2. Run `build.bat`, then zip the `dist\Media MultiTool Desktop` folder.
 3. On GitHub, make a new release whose tag matches (for example `v1.1.0`) and attach the zip.
 
-Which number you raise decides whether people are told:
-
-| Change | Version | The "new version" card |
-|---|---|---|
-| Small fix, build or README change | last number: `1.0.0` to `1.0.1` | not shown (the release is still on GitHub) |
-| New feature | middle number: `1.0.1` to `1.1.0` | shown |
-| Big change | first number: `1.1.0` to `2.0.0` | shown |
-
-Plain commits never trigger anything; only a published release does. The app asks GitHub for the latest release once per start, sends nothing else, and ignores drafts and pre-releases.
+Any release with a higher version than the installed one raises the red dot (compared as numbers: `1.10` is newer than `1.9`). Plain commits never trigger anything; only a published release does. Drafts and pre-releases are not offered by GitHub's "latest release", so they never show.
 
 ## Notes
 

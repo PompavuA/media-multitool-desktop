@@ -2,6 +2,7 @@
 /* The page: screens, pop-up menus and wiring to the Python backend (pywebview, or the dev HTTP bridge in a browser).
    The markup and styles are the approved design (design/mockup.html); the data here is real. */
 const APP_NAME = 'Media MultiTool Desktop';
+const REPO = 'PompavuA/media-multitool-desktop';     // the same repository the backend checks
 document.querySelectorAll('.appname').forEach(e => e.textContent = APP_NAME);
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -44,6 +45,7 @@ const S = {
   screen: 'download', phase: 'empty', url: '', media: null, preview: null, error: null, loadId: 0, tools: { ready: true },
   setup: { running: false, text: '', fraction: 0, error: null },
   trim: false, from: '0:00', to: '0:05', nameOn: false, name: '', plRange: false, rFrom: '1', rTo: '', batch: [],
+  acc: { accounts: [], warned: true, signin: { state: 'idle' } }, U: { current: '', newer: false, version: null, url: '' },
   started: {}, versions: null, sites: null, siteQ: '', upd: 'Check', lastClip: null,
 };
 const setP = (k, v) => { P[k] = v; api.set_pref(k, v); };
@@ -418,9 +420,10 @@ function viewSettings() {
   const step = (k, lo, hi) => `<span class="stepper" data-step="${k}"><button data-d="-1" ${P[k] <= lo ? 'disabled' : ''} aria-label="Less">−</button><em>${P[k]}</em><button data-d="1" ${P[k] >= hi ? 'disabled' : ''} aria-label="More">+</button></span>`;
   return `<div class="view" id="v-settings"><h1>Settings</h1>
     ${sec('Appearance')}<div class="card">${row('Dark mode', dayNight(P.dark), 'Starts dark. Flip the switch to move between night and day.')}</div>
+    ${sec('Accounts')}<div class="card"><div class="row"><span class="lbl">Accounts<small>For posts that only download when you’re signed in.</small></span><button class="link plain rowgo" data-act="open-accounts" aria-label="Open Accounts"><span class="${accAttention() ? 'bad-t' : ''}">${esc(accSummary())}</span> ${ic('chev')}</button></div></div>
     ${sec('Save to')}<div class="card">${dir('Video', 'dir_video')}${dir('Audio', 'dir_audio')}${dir('GIF', 'dir_gif')}</div>
     <div class="note">Opens the normal Windows folder picker. Each kind of file can go anywhere you like.</div>
-    ${sec('Behaviour')}<div class="card">${row('Fill in copied links', tog('clip', P.clip), 'Reads a link from the clipboard when the window comes forward')}${row('Check for new versions', tog('check_updates', P.check_updates), 'Asks GitHub for a newer release when the app starts. Nothing else is sent.')}${row('Notify when downloads finish', tog('notify', P.notify), 'A Windows notification when the queue is done')}</div>
+    ${sec('Behaviour')}<div class="card">${row('Fill in copied links', tog('clip', P.clip), 'Reads a link from the clipboard when the window comes forward')}${row('Notify about new versions', tog('check_updates', P.check_updates), 'Checks GitHub when you open the app.')}${row('Notify when downloads finish', tog('notify', P.notify), 'A Windows notification when the queue is done')}</div>
     ${sec('Subtitle defaults')}<div class="card">${row('Language', pop('lang', langName(P.sub_lang)))}${row('Include auto-generated', tog('auto_subs', P.auto_subs))}${row('Embed in video', tog('embed_subs', P.embed_subs))}</div>
     <div class="note">Not embedded = saved as a separate .srt file next to the video.</div>
     ${sec('Downloading')}<div class="card">${row('Simultaneous downloads', step('simul', 1, 6), 'How many downloads run at the same time')}${row('Parallel fragments' + tip('fragments'), step('fragments', 1, 16), 'Speed-up inside one download')}${row('Speed limit', pop('rate', (RATES.find(r => r[0] === P.rate_limit) || RATES[0])[1]))}${row('Retries', step('retries', 0, 30), 'Tries per failed connection')}</div>
@@ -438,7 +441,8 @@ function viewInfo() {
   const v = S.versions || { yt_dlp: '…', ffmpeg: '…', app: '' };
   return `<div class="view" id="v-info"><h1>Info</h1>
     <div class="vers"><div class="card"><span>yt-dlp · ${P.nightly ? 'nightly' : 'stable'}</span><b>${esc(v.yt_dlp)}</b></div><div class="card"><span>ffmpeg</span><b>${esc(v.ffmpeg)}</b></div></div>
-    <div class="card" style="margin-top:10px"><div class="row"><span class="lbl">Update yt-dlp now</span><button class="link" data-act="update" id="upd">${esc(S.upd)}</button></div><div class="row"><span class="lbl">App version</span><span class="val">${esc(v.app)}</span></div></div>
+    <div class="card" style="margin-top:10px"><div class="row"><span class="lbl">Update yt-dlp now</span><button class="link" data-act="update" id="upd">${esc(S.upd)}</button></div></div>
+    <div class="card" style="margin-top:10px"><div class="row"><span class="lbl">App version<small>${esc(v.app || S.U.current)}${S.U.newer ? ` · ${esc(S.U.version)} is available` : ''}</small></span><button class="${S.U.newer ? 'btn primary' : 'link'}" data-act="releases">${S.U.newer ? 'Download ' + esc(S.U.version) : 'View releases on GitHub'}</button></div></div>
     ${sec(`Supported sites${S.sites ? ' · ' + S.sites.length.toLocaleString() : ''}`)}
     <label class="search">${ic('search')}<input id="siteq" placeholder="Search sites" value="${esc(S.siteQ)}" spellcheck="false"></label><div id="sitelist">${sites}</div></div>`;
 }
@@ -451,14 +455,15 @@ function fillFoot() {
 let lastScreen = null;
 function render(animate) {
   const main = $('#main'), sc = main.scrollTop, focusId = document.activeElement && document.activeElement.id;
-  main.innerHTML = { download: viewDownload, queue: viewQueue, settings: viewSettings, info: viewInfo }[S.screen]();
+  main.innerHTML = { download: viewDownload, queue: viewQueue, settings: viewSettings, info: viewInfo, accounts: viewAccounts }[S.screen]();
   if (animate || lastScreen !== S.screen) { $('.view', main).classList.add('enter'); main.scrollTop = 0; } else main.scrollTop = sc;
   lastScreen = S.screen;
-  $$('#nav button').forEach(b => b.classList.toggle('on', b.dataset.nav === S.screen));
+  const navScreen = S.screen === 'accounts' ? 'settings' : S.screen;
+  $$('#nav button').forEach(b => b.classList.toggle('on', b.dataset.nav === navScreen));
   placeInd();
   if (focusId) { const el = document.getElementById(focusId); if (el && el.setSelectionRange) { el.focus(); const n = el.value.length; el.setSelectionRange(n, n); } }
 }
-function placeInd() { const b = $(`#nav button[data-nav="${S.screen}"]`); if (b) $('#ind').style.transform = `translateY(${b.offsetTop}px)`; }
+function placeInd() { const b = $(`#nav button[data-nav="${S.screen === 'accounts' ? 'settings' : S.screen}"]`); if (b) $('#ind').style.transform = `translateY(${b.offsetTop}px)`; }
 
 /* ---------- actions ---------- */
 let toastT; function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 2400); }
@@ -469,7 +474,7 @@ function dialog(title, body, confirm, onOk, danger, cancelLabel = 'Cancel') {
   d.addEventListener('click', e => { const x = e.target.closest('[data-x]'); if (!x) return; closeDialog(); if (x.dataset.x === 'ok') onOk(); });
   $('#dialogs').appendChild(d); $('[data-x="cancel"]', d).focus();
 }
-function closeDialog() { $('#dialogs').innerHTML = ''; }
+function closeDialog(force) { if (!force && $('#dialogs .scrim.lock')) return; $('#dialogs').innerHTML = ''; }   // a locked dialog (warning, sign-in) ignores Esc and outside clicks
 function failDialog(h) {
   const n = h.failed.length;
   dialog(`${n} item${n === 1 ? '' : 's'} couldn’t be downloaded`, `The other ${h.files.length} ${h.files.length === 1 ? 'is' : 'are'} saved. Each failed item was tried 3 times.<br><br>` +
@@ -570,7 +575,7 @@ document.addEventListener('click', e => {
   if (tg) {
     const k = tg.dataset.tog;
     if (k === 'trim' || k === 'nameOn') { S[k] = !S[k]; if (k === 'trim' && S.trim) { S.from = '0:00'; S.to = clock(S.media && S.media.seconds > 0 ? Math.min(5, S.media.seconds) : 5); } tg.setAttribute('aria-checked', S[k]); }
-    else { setP(k, !P[k]); tg.setAttribute('aria-checked', !!P[k]); if (k === 'dark') applyTheme(true); }
+    else { setP(k, !P[k]); tg.setAttribute('aria-checked', !!P[k]); if (k === 'dark') applyTheme(true); if (k === 'check_updates') setTimeout(() => api.check_app_update().then(applyUpdate).catch(() => {}), 250); }
     const on = k === 'trim' || k === 'nameOn' ? S[k] : P[k];
     if (['trim', 'nameOn', 'own_folder', 'subtitles'].includes(k)) {
       const nx = tg.closest('.row').nextElementSibling; if (nx && nx.classList.contains('xp')) { nx.classList.toggle('open', on); if (on) followOpen(k); }
@@ -591,6 +596,12 @@ document.addEventListener('click', e => {
     case 'setup': startSetup(); break;
     case 'go': { const b = buttonInfo(); if (b.state === 'idle') startDownload(); else if (b.state === 'failed') api.retry_job(b.id).then(poll); break; }
     case 'bgo': startBatch(); break;
+    case 'open-accounts': openAccounts(); break;
+    case 'back-settings': S.screen = 'settings'; render(true); break;
+    case 'add-account': chooser(); break;
+    case 'import-open': importDialog(a.dataset.svc); break;
+    case 'manage': managePanel(a.dataset.svc); break;
+    case 'releases': api.open_url(S.U.newer ? S.U.url : `https://github.com/${REPO}/releases`); break;
     case 'retry-failed': { const b = buttonInfo(); if (b.hist) retryFailed(b.hist); break; }
     case 'fail-details': { const b = buttonInfo(); if (b.hist) failDialog(b.hist); break; }
     case 'show-folder': { const h = (S.started[keyOf()] || []).map(id => STATE.history.find(x => x.id === id)).find(Boolean); if (h) api.reveal(h.id); break; }
@@ -676,19 +687,102 @@ const toggleSidebar = () => { setP('sidebar_collapsed', !P.sidebar_collapsed); a
 $('#sbToggle').addEventListener('click', toggleSidebar);
 addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') { e.preventDefault(); toggleSidebar(); } });
 
-/* ---------- a newer version of the app on GitHub ---------- */
-function showUpdate(u) {
-  const n = document.createElement('div'); n.id = 'updnote'; n.setAttribute('role', 'status');
-  n.innerHTML = `<h4>A new version is available</h4><p>Version ${esc(u.version)} is on GitHub. You have ${esc(u.current)}.</p>
-    <div class="acts"><button class="btn primary" data-up="open">View on GitHub</button><button class="btn" data-up="dismiss">Dismiss</button></div>`;
-  n.addEventListener('click', e => {
-    const b = e.target.closest('[data-up]'); if (!b) return;
-    if (b.dataset.up === 'open') api.open_url(u.url); else api.dismiss_update(u.version);
-    n.classList.remove('show'); setTimeout(() => n.remove(), 400);
-  });
-  $('#win').appendChild(n); requestAnimationFrame(() => requestAnimationFrame(() => n.classList.add('show')));
+/* ---------- accounts ---------- */
+const accSummary = () => { const a = S.acc.accounts; return a.some(x => x.attention) ? `${a.filter(x => x.attention).length} needs attention` : !a.length ? 'Not signed in' : a.length <= 2 ? a.map(x => x.label).join(', ') : `${a.length} accounts`; };
+const accAttention = () => S.acc.accounts.some(x => x.attention);
+const SERVICES = [{ id: 'instagram', label: 'Instagram', domain: 'instagram.com', icon: 'ig' }];
+const svcOf = id => SERVICES.find(x => x.id === id);
+async function loadAccounts(draw) { try { S.acc = await api.accounts_state(); } catch (e) { /* keep what we have */ } if (draw && S.screen !== 'download' && S.screen !== 'queue') render(false); else if (S.screen === 'settings') render(false); }
+function viewAccounts() {
+  const rows = S.acc.accounts.map(a => { const sv = svcOf(a.service) || {};
+    return `<div class="row"><span class="igtile">${ic(sv.icon || 'ig')}</span><span class="lbl">${esc(a.label)}<small class="${a.attention ? 'bad-t' : 'ok-t'}">${a.attention ? 'Session expired' : 'Session active'}</small></span><button class="link" data-act="manage" data-svc="${a.service}">${a.attention ? 'Manage account' : 'Manage account'}</button></div>`; }).join('');
+  const free = SERVICES.filter(x => !S.acc.accounts.some(a => a.service === x.id));
+  const body = !S.acc.accounts.length
+    ? `<div class="card hero"><div class="ic">${ic('people')}</div><b style="color:var(--text);font-weight:600;font-size:16px">No accounts yet</b><br>Some posts, like age-restricted reels, only download when you’re signed in. Sign in once and the app uses it for those links.
+        <div style="display:flex;flex-direction:column;align-items:center;gap:10px;margin-top:18px"><button class="btn primary" data-act="add-account">Add account</button><button class="link plain" data-act="import-open" data-svc="instagram">Import cookies instead</button></div></div>`
+    : `<div class="card">${rows}</div><div class="note">Used only for ${S.acc.accounts.map(a => esc(a.label)).join(', ')} links. Kept on this PC, encrypted for your Windows user.</div>${free.length ? `<div style="padding:14px 0 0"><button class="btn" data-act="add-account">Add account</button></div>` : `<div class="note" style="text-align:center">${ic('check', 'ok-t')} Every available service is connected.<br>More services will appear here.</div>`}`;
+  return `<div class="view" id="v-accounts"><button class="backlink" data-act="back-settings">${ic('back')}Settings</button><h1>Accounts</h1>${body}</div>`;
 }
-async function checkUpdate() { try { const u = await api.check_app_update(); if (u && !$('#updnote')) showUpdate(u); } catch (e) { /* offline: nothing to say */ } }
+/* the warning, shown once: only "I understand", locked for 3 seconds, no Esc, no click outside */
+function accountsWarning(then) {
+  const d = document.createElement('div'); d.className = 'scrim lock';
+  d.innerHTML = `<div class="dialog" role="alertdialog" aria-modal="true" aria-label="Before you add an account"><h3>Before you add an account</h3>
+    <p>Some services, like Instagram, can ban an account that downloads too many videos. If you plan to download a lot, use a spare account instead of your main one.<br><br>The app only uses your account when a post can’t be opened without it. If an account is banned or restricted, we are not liable.</p>
+    <div class="acts"><button class="btn primary" data-x="ok" disabled>I understand (3)</button></div></div>`;
+  $('#dialogs').appendChild(d);
+  const b = $('[data-x="ok"]', d); let n = 3;
+  const t = setInterval(() => { n--; if (n > 0) b.textContent = `I understand (${n})`; else { clearInterval(t); b.textContent = 'I understand'; b.disabled = false; b.focus(); } }, 1000);
+  b.addEventListener('click', () => { if (b.disabled) return; closeDialog(true); P.accounts_warned = true; S.acc.warned = true; api.accounts_ack_warning(); then && then(); });
+}
+async function openAccounts() {
+  S.screen = 'accounts'; await loadAccounts(false); render(true);
+  if (!S.acc.warned) accountsWarning();
+}
+function chooser() {
+  const d = document.createElement('div'); d.className = 'scrim';
+  d.innerHTML = `<div class="dialog wide" role="dialog" aria-label="Add an account"><h3>Add an account</h3><p>Sign in once. ${APP_NAME} uses it only for links from that service.</p>
+    <div class="stack">${SERVICES.filter(x => !S.acc.accounts.some(a => a.service === x.id)).map(x => `<button class="igwide" data-svc="${x.id}">${ic(x.icon)}<span><b>${x.label}</b><small>Sign in on ${x.domain}</small></span><span class="go-ar">${ic('arrow')}</span></button>`).join('')}
+    <div class="note" style="text-align:center;padding:0">More services will appear here.</div><hr style="border:0;height:1px;background:var(--line);margin:4px 0"><button class="link plain" data-x="import" style="align-self:center">Import cookies instead</button></div>
+    <div class="acts"><button class="btn" data-x="cancel">Cancel</button></div></div>`;
+  d.addEventListener('mousedown', e => { if (e.target === d) closeDialog(); });
+  d.addEventListener('click', e => { const sv = e.target.closest('[data-svc]'), x = e.target.closest('[data-x]');
+    if (sv) { closeDialog(); startSignIn(sv.dataset.svc); } else if (x) { closeDialog(); if (x.dataset.x === 'import') importDialog('instagram'); } });
+  $('#dialogs').appendChild(d);
+}
+async function startSignIn(id) {
+  const sv = svcOf(id); await api.accounts_sign_in(id);
+  const d = document.createElement('div'); d.className = 'scrim lock';
+  d.innerHTML = `<div class="dialog" role="alertdialog" aria-label="Signing in"><h3>Sign in to ${sv.label}</h3><p>A ${sv.label} window is open. Sign in there and it closes by itself.<br><br><b style="color:var(--text)">Your password goes to ${sv.label}, not to this app.</b> ${APP_NAME} only keeps the session cookies, on this PC, and uses them for ${sv.label} links.</p>
+    <div class="state-center" style="min-height:70px"><div class="spin"></div></div></div>`;
+  $('#dialogs').appendChild(d);
+  const t = setInterval(async () => {
+    let st; try { st = await api.accounts_sign_in_status(); } catch (e) { return; }
+    if (st.state === 'open') return;
+    clearInterval(t); closeDialog(true); await loadAccounts(true);
+    if (st.state === 'done') toast(`Signed in to ${sv.label}`); else if (st.message) dialog(`Not signed in to ${sv.label}`, esc(st.message), 'Import cookies instead', () => importDialog(id), false, 'Close');
+  }, 1000);
+}
+function importDialog(id) {
+  const sv = svcOf(id), d = document.createElement('div'); d.className = 'scrim';
+  d.innerHTML = `<div class="dialog wide" role="dialog" aria-label="Import cookies"><h3>Import cookies</h3><p>For when signing in doesn’t work. <b style="color:var(--text)">Cookies open your account. Only import your own.</b></p>
+    <details style="margin-top:10px"><summary style="cursor:pointer;color:var(--text);font-size:13.5px">How to get a cookies file</summary><ol class="steps">
+    <li>Sign in to <b>${sv.domain}</b> in your desktop browser.</li><li>Add <b>a cookies.txt export extension</b> for your browser.</li><li>With ${sv.domain} open, export the cookies for <b>this site</b>.</li><li>Choose that .txt file here, or paste its text below.</li></ol></details>
+    <div class="stack" style="margin-top:12px"><button class="btn" data-x="file">${ic('folder')}Choose cookies.txt file</button></div>
+    <textarea class="field" id="ckText" placeholder="…or paste the text of a cookies.txt file here" spellcheck="false"></textarea>
+    <div class="note" id="ckMsg" style="padding:6px 2px 0;min-height:36px"></div>
+    <div class="acts"><button class="btn" data-x="cancel">Cancel</button><button class="btn primary" data-x="save" disabled>Save</button></div></div>`;
+  d.addEventListener('mousedown', e => { if (e.target === d) closeDialog(); });
+  const ta = $('#ckText', d), msg = $('#ckMsg', d), save = $('[data-x="save"]', d); let ok = false;
+  const MSG = { not_cookies: ['This isn’t a cookies.txt file', 'Use the whole file; it starts with “# Netscape HTTP Cookie File”.'], no_login: [`No ${sv.label} login in this text`, `It needs a sessionid cookie for ${sv.domain}. Export again while signed in.`] };
+  async function check() { const r = await api.accounts_check(id, ta.value); ok = r.status === 'ok'; save.disabled = !ok;
+    msg.innerHTML = ok ? `<span class="ok-t">Found ${/^[aeiou]/i.test(sv.label) ? 'an' : 'a'} ${sv.label} login</span><br>${r.count} cookie${r.count === 1 ? '' : 's'} for ${sv.domain}.` : MSG[r.status] ? `<span class="bad-t">${MSG[r.status][0]}</span><br>${MSG[r.status][1]}` : ''; }
+  ta.addEventListener('input', () => check());
+  d.addEventListener('click', async e => { const x = e.target.closest('[data-x]'); if (!x) return;
+    if (x.dataset.x === 'cancel') closeDialog();
+    else if (x.dataset.x === 'file') { const t = await api.accounts_pick_file(); if (t === '') msg.innerHTML = '<span class="bad-t">Couldn’t read that file.</span>'; else if (t) { ta.value = t; check(); } }
+    else if (x.dataset.x === 'save' && ok) { const r = await api.accounts_import(id, ta.value); if (r.status === 'ok') { closeDialog(); await loadAccounts(true); toast(`${sv.label} account added`); } else msg.innerHTML = '<span class="bad-t">Couldn’t store the session on this PC.</span>'; } });
+  $('#dialogs').appendChild(d); ta.focus();
+}
+function managePanel(id) {
+  const a = S.acc.accounts.find(x => x.service === id); if (!a) return; const sv = svcOf(id);
+  const d = document.createElement('div'); d.className = 'scrim';
+  d.innerHTML = `<div class="dialog wide" role="dialog" aria-label="${sv.label} account"><div style="display:flex;gap:12px;align-items:center"><span class="igtile">${ic(sv.icon)}</span><div><h3 style="margin:0">${sv.label}</h3><small class="${a.attention ? 'bad-t' : 'ok-t'}">${a.attention ? 'Session expired' : 'Session active'}</small></div></div>
+    ${a.attention ? `<p style="margin-top:12px">${sv.label} ended this session. Links that need a login will fail until you sign out, delete it and add the account again.</p>` : ''}
+    <div class="kv2"><span>Used for</span><b>${sv.domain} links</b><span>Added</span><b>${new Date(a.since).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })}${a.imported ? ', from a cookies file' : ', signed in'}</b><span>Stored</span><b>On this PC, encrypted</b></div>
+    <div class="stack"><button class="btn del" data-x="out">Sign out and delete</button><button class="btn" data-x="cancel">Close</button></div></div>`;
+  d.addEventListener('mousedown', e => { if (e.target === d) closeDialog(); });
+  d.addEventListener('click', e => { const x = e.target.closest('[data-x]'); if (!x) return; closeDialog();
+    if (x.dataset.x === 'out') dialog(`Sign out of ${sv.label}?`, 'The stored session is deleted from this PC. Links that need a login will fail until you add an account again.', 'Sign out and delete', async () => { await api.accounts_remove(id); await loadAccounts(true); toast(`Signed out of ${sv.label}`); }, true); });
+  $('#dialogs').appendChild(d);
+}
+
+/* ---------- new versions: the red dot and the Info card ---------- */
+function applyUpdate(u) {
+  if (!u) return; S.U = u;
+  const dot = $('#infodot'); if (dot) dot.style.display = u.newer ? '' : 'none';
+  if (S.screen === 'info') render(false);
+}
+async function checkUpdate() { try { applyUpdate(await api.check_app_update()); } catch (e) { /* offline: nothing to say */ } }
 
 /* ---------- first-run setup ---------- */
 async function startSetup() {
@@ -705,7 +799,7 @@ async function startSetup() {
   try {
     await ready();
     const b = await api.boot();
-    P = b.prefs; S.tools = b.tools; applyTheme(false); applySidebar(); fillFoot(); render(false);
+    P = b.prefs; S.tools = b.tools; applyUpdate(b.update); loadAccounts(false); applyTheme(false); applySidebar(); fillFoot(); render(false);
     api.versions().then(v => { S.versions = v; fillFoot(); });
     await poll(); setInterval(poll, 600);
     clipFill().catch(() => {});

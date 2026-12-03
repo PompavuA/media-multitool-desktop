@@ -60,32 +60,52 @@ def cache_dir():
 
 # ---------------------------------------------------------------- new versions of this app
 
-REPO = "PompavuA/media-multitool-desktop"
+REPO = "PompavuA/media-multitool-desktop"     # the one place that names the repository
+RELEASES_PAGE = f"https://github.com/{REPO}/releases"
+CHECK_EVERY = 12 * 3600                       # seconds between two update checks
 
 
-def version_tuple(v):
-    """'v1.2.3' -> (1, 2, 3). Anything after a dash (a pre-release tag) is ignored."""
-    return tuple(int(n) for n in re.findall(r"\d+", str(v).lstrip("vV").split("-")[0]))
+def version_parts(v):
+    """'v2.2-test1' -> (2, 2). None when it isn't dot-separated numbers (unparsable is never newer)."""
+    core = str(v or "").strip().lstrip("vV").split("-")[0].split("+")[0]
+    parts = core.split(".")
+    if not core or any(not p.isdigit() or len(p) > 6 for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
 
 
-def feature_level(v):
-    """The part of a version that means 'new features': major and minor (1.2.3 -> (1, 2)). The last number is for small fixes."""
-    return (version_tuple(v) + (0, 0))[:2]
+def is_newer(remote, installed):
+    """'2.10' > '2.9'; 'v2.1' == '2.1'; a final release beats its own test build ('2.2' > '2.2-test1'); test builds of one version never beat it;
+    anything unreadable is not newer."""
+    r, i = version_parts(remote), version_parts(installed)
+    if r is None or i is None:
+        return False
+    n = max(len(r), len(i))
+    r, i = r + (0,) * (n - len(r)), i + (0,) * (n - len(i))
+    if r != i:
+        return r > i
+    return "-" in str(installed).strip() and "-" not in str(remote).strip()
 
 
-def check_app_update(current):
-    """Asks GitHub for the latest release of this app. Returns {'version', 'url'} only if it brings new features, that is,
-    its major or minor number is higher than `current`'s. A small-fix release (1.0.0 -> 1.0.1) stays silent.
-    Any failure (offline, rate limit, no release published yet) just means 'nothing to report'."""
+def parse_release(j):
+    """GitHub's 'latest release' answer -> {'version', 'url'}, or None if it isn't a clean answer.
+    Only the top-level tag_name and html_url count (the nested 'author' object has an html_url too); the page must be on github.com."""
+    if not isinstance(j, dict):
+        return None
+    tag = str(j.get("tag_name") or "").strip().lstrip("vV")
+    if version_parts(tag) is None:
+        return None
+    url = j.get("html_url")
+    return {"version": tag, "url": url if isinstance(url, str) and url.startswith("https://github.com/") else RELEASES_PAGE}
+
+
+def fetch_latest(timeout=5):
+    """One plain request, no account. None for anything that isn't a clean answer (offline, no release yet, rate limit...)."""
     req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
                                  headers={"User-Agent": "MediaMultiToolDesktop", "Accept": "application/vnd.github+json"})
     try:
-        with urllib.request.urlopen(req, timeout=8) as r:
-            j = json.load(r)
-        tag = j.get("tag_name") or ""
-        if j.get("draft") or j.get("prerelease") or feature_level(tag) <= feature_level(current):
-            return None
-        return {"version": tag.lstrip("vV"), "url": j.get("html_url") or f"https://github.com/{REPO}/releases/latest"}
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return parse_release(json.load(r))
     except (OSError, ValueError, AttributeError):
         return None
 
@@ -307,27 +327,77 @@ def parse_info(j, url, info_file=None):
     }
 
 
-def get_info(url):
-    def attempt():
-        code, out, err = _run(_base() + ["--dump-single-json", "--flat-playlist", "--no-warnings", url], 120)
+class _Failed(EngineError):
+    """A failed yt-dlp run; `raw` is its whole error output, for deciding whether a login was the problem."""
+    def __init__(self, msg, raw=""):
+        super().__init__(msg)
+        self.raw = raw
+
+
+def _with_cookies(accounts, url, session):
+    """A throwaway cookies file for ONE run (yt-dlp rewrites it, so every attempt gets its own) or None; the caller deletes it."""
+    return accounts.temp_cookies(url) if session and accounts else None
+
+
+def _login_error(accounts, url, e, session):
+    """The same error, in plain login words when a login was the problem."""
+    msg = accounts.explain(url, e.raw, session) if accounts else None
+    return EngineError(msg) if msg else e
+
+
+def get_info(url, accounts=None):
+    """What a link offers. Anonymous first; only when that fails for want of a login AND an account exists is it repeated once with the account."""
+    def attempt(session):
+        ck = _with_cookies(accounts, url, session)
+        try:
+            # with a session, warnings stay on: "cookies are no longer valid" is only a warning, and it is how an expired session shows
+            cmd = _base() + ["--dump-single-json", "--flat-playlist"] + ([] if ck else ["--no-warnings"]) + (["--cookies", str(ck)] if ck else []) + [url]
+            code, out, err = _run(cmd, 120)
+        finally:
+            if ck:
+                ck.unlink(missing_ok=True)
+        if ck:
+            accounts.note_failure(url, err, True)     # a dying session is marked even when this run worked
         if code != 0:
-            raise EngineError(_info_error(err))
+            raise _Failed(_info_error(err), err)
         return out
+
+    def run(session):
+        try:
+            return attempt(session)
+        except _Failed as e:
+            from accounts import classify_failure
+            if "isn't supported" in str(e) or not cache_dir().exists() or classify_failure(e.raw, session) is not None:
+                raise
+            clear_cache()  # stale helper data is the usual cause of a failure (not a login wall: a repeat would only be one more request)
+            return attempt(session)
+    session = False
     try:
-        out = attempt()
-    except EngineError as e:
-        if "isn't supported" in str(e) or not cache_dir().exists():
-            raise
-        clear_cache()  # stale helper data is the usual cause of a failure
-        out = attempt()
-    d = cache_dir().parent / "info"
-    d.mkdir(parents=True, exist_ok=True)
-    for old in d.glob("*.json"):
-        if time.time() - old.stat().st_mtime > INFO_MAX_AGE:
-            old.unlink(missing_ok=True)
-    f = d / f"{hashlib.md5(url.encode()).hexdigest()[:10]}-{int(time.time())}.json"
-    f.write_text(out, encoding="utf-8")
-    return parse_info(json.loads(out), url, str(f))
+        out = run(False)
+    except _Failed as e:
+        from accounts import retry_with_account
+        if not retry_with_account(e.raw, accounts and accounts.has(url)):
+            raise _login_error(accounts, url, e, False)
+        session = True
+        try:
+            out = run(True)
+        except _Failed as e2:
+            raise _login_error(accounts, url, e2, True)
+    # keep the full answer so the download can start from it (no second analysis); old ones are pruned.
+    # Not with a session: yt-dlp copies matching cookies into the JSON, and they must never sit on disk unencrypted.
+    info_file = None
+    if not session:
+        d = cache_dir().parent / "info"
+        d.mkdir(parents=True, exist_ok=True)
+        for old in d.glob("*.json"):
+            if time.time() - old.stat().st_mtime > INFO_MAX_AGE:
+                old.unlink(missing_ok=True)
+        f = d / f"{hashlib.md5(url.encode()).hexdigest()[:10]}-{int(time.time())}.json"
+        f.write_text(out, encoding="utf-8")
+        info_file = str(f)
+    media = parse_info(json.loads(out), url, info_file)
+    media["needs_login"] = session
+    return media
 
 
 def _info_error(err):
@@ -371,13 +441,13 @@ def kill_tree(proc):
         proc.kill()
 
 
-def run_download(url, o, out_dir, on_progress, on_proc, info_file=None, selection=None):
+def run_download(url, o, out_dir, on_progress, on_proc, info_file=None, selection=None, cookies=None):
     """Runs yt-dlp once. Returns {files: [{path, index}], errors: {index: reason}, code, tail}.
 
     `selection` lists the playlist positions this run covers (used to attribute failures)."""
     files_txt = Path(tempfile.mkdtemp(prefix="md-")) / "files.txt"
     use_info = info_file and Path(info_file).exists() and time.time() - Path(info_file).stat().st_mtime < INFO_MAX_AGE and not o.playlist
-    cmd = _base() + ["--newline", "--print-to-file", "after_move:%(playlist_index|0)s\t%(filepath)s", str(files_txt)]
+    cmd = _base() + (["--cookies", str(cookies)] if cookies else []) + ["--newline", "--print-to-file", "after_move:%(playlist_index|0)s\t%(filepath)s", str(files_txt)]
     cmd += model.build_args(o, out_dir) + (["--load-info-json", info_file] if use_info else [url])
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                             bufsize=1, creationflags=NO_WINDOW)

@@ -8,16 +8,18 @@ import os
 import re
 import sys
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import accounts
 import engine
 import jobs
 import prefs as prefs_mod
 import winutil
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2"
 UI = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)) / "ui"
 
 
@@ -27,17 +29,19 @@ class Api:
     def __init__(self):
         self._window = None
         self._prefs = prefs_mod.Prefs()
-        self._jobs = jobs.Manager(self._prefs)
+        self._accounts = accounts.Accounts(self._prefs)
+        self._jobs = jobs.Manager(self._prefs, self._accounts)
+        self._signin = {"state": "idle", "service": None, "message": ""}
         self._setup = {"running": False, "text": "", "fraction": 0.0, "error": None}
 
     # ---- start up
     def boot(self):
         st = engine.tool_status()
+        self._accounts.sweep_temp()
         threading.Thread(target=self._daily_update, daemon=True).start()
-        return {"prefs": self._prefs.all(), "tools": {"ready": st["ready"], "missing": st["missing"]}, "app_version": APP_VERSION}
+        return {"prefs": self._prefs.all(), "tools": {"ready": st["ready"], "missing": st["missing"]}, "app_version": APP_VERSION, "update": self.update_info()}
 
     def _daily_update(self):
-        import time
         if not engine.tool_status()["paths"]["yt-dlp"] or time.time() - self._prefs.get("last_update") < 86400:
             return
         try:
@@ -83,7 +87,7 @@ class Api:
 
     def info(self, url):
         try:
-            return {"media": engine.get_info(url)}
+            return {"media": engine.get_info(url, self._accounts)}
         except engine.EngineError as e:
             return {"error": str(e)}
         except Exception as e:
@@ -141,24 +145,128 @@ class Api:
         res = self._window.create_file_dialog(webview.FileDialog.FOLDER, directory=start)
         return os.path.normpath(res[0]) if res else None
 
-    # ---- info page
     # ---- new versions of this app
-    def check_app_update(self):
-        """A newer release on GitHub that the user hasn't dismissed, or None. Does nothing if the setting is off."""
-        if not self._prefs.get("check_updates"):
-            return None
-        r = engine.check_app_update(APP_VERSION)
-        if r and r["version"] != self._prefs.get("update_dismissed"):
-            return dict(r, current=APP_VERSION)
-        return None
+    def update_info(self):
+        """What the page shows: the installed version and, if GitHub is known to have a newer one, its version and page.
+        With the setting off nothing is reported as new (the Info button still opens the releases page)."""
+        latest = self._prefs.get("update_latest")
+        newer = bool(self._prefs.get("check_updates") and isinstance(latest, dict) and engine.is_newer(latest.get("version"), APP_VERSION))
+        return {"current": APP_VERSION, "newer": newer, "version": latest["version"] if newer else None,
+                "url": latest["url"] if newer else engine.RELEASES_PAGE}
 
-    def dismiss_update(self, version):
-        self._prefs.set("update_dismissed", str(version))
+    def check_app_update(self):
+        """Asks GitHub for the latest release, at most once every 12 hours and never with the setting off. Failures are silent:
+        the check time is saved only after a good answer, so the next start tries again."""
+        if self._prefs.get("check_updates") and time.time() - self._prefs.get("update_checked") >= engine.CHECK_EVERY:
+            r = engine.fetch_latest()
+            if r:
+                self._prefs.set("update_latest", r)
+                self._prefs.set("update_checked", time.time())
+        return self.update_info()
 
     def open_url(self, url):
         """Opens a page of this app's own GitHub repository in the browser. Nothing else can be opened from the page."""
-        if str(url).startswith(f"https://github.com/{engine.REPO}"):
+        url = str(url)
+        if url == f"https://github.com/{engine.REPO}" or url.startswith(f"https://github.com/{engine.REPO}/"):
             webbrowser.open(url)
+
+    # ---- accounts
+    def accounts_state(self):
+        return {"accounts": self._accounts.list(), "warned": bool(self._prefs.get("accounts_warned")), "signin": dict(self._signin)}
+
+    def accounts_ack_warning(self):
+        self._prefs.set("accounts_warned", True)
+
+    def accounts_remove(self, service_id):
+        s = accounts.service_by_id(service_id)
+        if s:
+            self._accounts.remove(s)
+
+    def accounts_check(self, service_id, text):
+        """What a pasted cookies.txt holds: {status: empty|not_cookies|no_login|ok, count}."""
+        s = accounts.service_by_id(service_id)
+        status, found = accounts.check_cookies(s, text) if s else ("empty", [])
+        return {"status": status, "count": len(found)}
+
+    def accounts_import(self, service_id, text):
+        s = accounts.service_by_id(service_id)
+        status, found = accounts.check_cookies(s, text) if s else ("empty", [])
+        if status != "ok":
+            return {"status": status}
+        try:
+            self._accounts.save(s, found, imported=True)
+        except OSError:
+            return {"status": "error"}
+        return {"status": "ok"}
+
+    def accounts_pick_file(self):
+        """The Windows file picker for a cookies.txt. Returns its text (None if cancelled, '' if it can't be read)."""
+        if not self._window:
+            return None
+        import webview
+        res = self._window.create_file_dialog(webview.FileDialog.OPEN, directory=str(Path.home() / "Downloads"),
+                                              file_types=("Cookie files (*.txt)", "All files (*.*)"))
+        if not res:
+            return None
+        try:
+            p = Path(res[0])
+            return p.read_text(encoding="utf-8", errors="replace") if p.stat().st_size < 2_000_000 else ""
+        except OSError:
+            return ""
+
+    def accounts_sign_in(self, service_id):
+        s = accounts.service_by_id(service_id)
+        if not s or self._signin["state"] == "open":
+            return
+        if not self._window:
+            self._signin = {"state": "failed", "service": s.id, "message": "Signing in needs the app window (it isn't available in the browser test mode)."}
+            return
+        self._signin = {"state": "open", "service": s.id, "message": ""}
+        threading.Thread(target=self._sign_in, args=(s,), daemon=True).start()
+
+    def accounts_sign_in_status(self):
+        return dict(self._signin)
+
+    def _sign_in(self, s):
+        """A separate window on the service's own login page. When its session cookie shows up the window closes, the session is
+        stored and the window's own cookies and storage are wiped. Closing the window first ends it with a plain message."""
+        import webview
+        w = None
+        got = None
+        try:
+            w = webview.create_window(f"Sign in to {s.label}", url=f"https://www.{s.domain}/accounts/login/", width=520, height=800, min_size=(420, 560),
+                                      background_color="#ffffff")
+            closed = threading.Event()
+            w.events.closed += closed.set
+            w.events.loaded += lambda: _guard_links(w)
+            while not closed.is_set():
+                time.sleep(1)
+                try:
+                    found = accounts.cookies_from_webview(w.get_cookies(), s)
+                except Exception:
+                    continue                       # not loaded yet, or just closed
+                if accounts.has_login(found):
+                    got = found
+                    break
+            if got:
+                self._accounts.save(s, got, imported=False)
+        except Exception as e:
+            self._signin = {"state": "failed", "service": s.id, "message": f"Couldn't open the sign-in window. ({type(e).__name__})"}
+            return
+        finally:
+            if w:
+                try:
+                    w.clear_cookies()
+                    w.evaluate_js("try{localStorage.clear();sessionStorage.clear()}catch(e){}")
+                except Exception:
+                    pass
+                try:
+                    w.destroy()
+                except Exception:
+                    pass
+        self._signin = ({"state": "done", "service": s.id, "message": ""} if got else
+                        {"state": "closed", "service": s.id, "message": f"The window was closed before {s.label} accepted a login. If you typed a password, "
+                         f"check it: after a wrong password {s.label} shows a captcha and then a logged-out page. You can also use Import cookies instead."})
 
     def versions(self):
         return {"yt_dlp": engine.ytdlp_version(), "ffmpeg": engine.ffmpeg_version(), "app": APP_VERSION}
@@ -176,6 +284,30 @@ class Api:
 
     def clear_cache(self):
         engine.clear_cache()
+
+
+def _guard_links(window):
+    """App links (instagram://, intent://, fb://, market://) must not navigate the sign-in window: anything that isn't http(s) is cancelled.
+    Reaches WebView2 through the window's native form, so it is best effort: without it the page still works."""
+    if getattr(window, "_mmd_guarded", False):
+        return
+    try:
+        from System import Func, Type
+
+        def attach():                       # WebView2 may only be touched on the window's own UI thread
+            try:
+                core = window.native.browser.webview.CoreWebView2
+
+                def block(sender, args):
+                    if not accounts.link_allowed(args.Uri):
+                        args.Cancel = True
+                core.NavigationStarting += block
+                window._mmd_guarded = True
+            except Exception:
+                pass
+        window.native.Invoke(Func[Type](attach))
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- dev bridge
