@@ -1,9 +1,10 @@
-"""The 'new version on GitHub' check: version comparison, what GitHub's answer means, and what the page may ask for."""
+"""The 'new version on GitHub' check: version comparison, what GitHub's answer means, the 12-hour rule, and what the page may ask for."""
 import io
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -13,6 +14,8 @@ os.environ["MEDIA_DESKTOP_HOME"] = tempfile.mkdtemp(prefix="md-test-")
 
 import app  # noqa: E402
 import engine  # noqa: E402
+
+PAGE = f"https://github.com/{engine.REPO}/releases/tag/v9.0"
 
 
 class FakeResponse(io.BytesIO):
@@ -32,76 +35,123 @@ def answer(payload=None, error=None):
 
 
 class Versions(unittest.TestCase):
-    def test_comparison(self):
-        v = engine.version_tuple
-        self.assertEqual((1, 2, 3), v("v1.2.3"))
-        self.assertTrue(v("1.10.0") > v("1.9.9"))          # numbers, not text
-        self.assertTrue(v("v2.0") > v("1.9.9"))
-        self.assertEqual((1, 0, 1), v("v1.0.1-beta.2"))     # a tag suffix is ignored
+    def test_numbers_not_text(self):
+        n = engine.is_newer
+        self.assertTrue(n("2.10", "2.9"))
+        self.assertTrue(n("v1.2.3", "1.2.2"))
+        self.assertFalse(n("v2.1", "2.1"))
+        self.assertFalse(n("2.0", "2.1"))
+        self.assertTrue(n("2.1.1", "2.1"))
+        self.assertFalse(n("2.1", "2.1.0"))
+
+    def test_final_beats_its_own_test_build_but_test_builds_never_count(self):
+        n = engine.is_newer
+        self.assertTrue(n("2.2", "2.2-test1"))
+        self.assertTrue(n("2.3", "2.2-test1"))
+        self.assertFalse(n("2.2-test2", "2.2-test1"))      # a test build is never an update
+        self.assertFalse(n("2.2-test1", "2.2"))
+        self.assertTrue(n("2.3-test1", "2.2"))              # numerically higher; only same-version test builds are special-cased
+
+    def test_unparsable_is_not_newer(self):
+        for bad in ("", None, "abc", "1.x", "1..2", "latest"):
+            self.assertFalse(engine.is_newer(bad, "1.0"), bad)
+            self.assertFalse(engine.is_newer("2.0", bad), bad)
+
+    def test_parts(self):
+        self.assertEqual((1, 0, 1), engine.version_parts("v1.0.1-beta.2"))
+        self.assertIsNone(engine.version_parts("1.0.1a"))
 
 
-class CheckOnGitHub(unittest.TestCase):
+class ParseRelease(unittest.TestCase):
+    def test_tag_and_page(self):
+        self.assertEqual({"version": "9.0", "url": PAGE}, engine.parse_release({"tag_name": "v9.0", "html_url": PAGE}))
+
+    def test_page_must_be_on_github(self):
+        for url in ("https://evil.example/x", "http://github.com/x", None, 5):
+            self.assertEqual(engine.RELEASES_PAGE, engine.parse_release({"tag_name": "1.2", "html_url": url})["url"])
+
+    def test_only_top_level_keys_count(self):
+        j = {"author": {"html_url": "https://github.com/someone", "tag_name": "v99"}, "tag_name": "v3.0"}
+        self.assertEqual({"version": "3.0", "url": engine.RELEASES_PAGE}, engine.parse_release(j))
+
+    def test_garbage(self):
+        for j in (None, [], {}, {"tag_name": "nightly"}, {"tag_name": ""}):
+            self.assertIsNone(engine.parse_release(j))
+
+
+class Fetch(unittest.TestCase):
     def setUp(self):
         self._open = urllib.request.urlopen
 
     def tearDown(self):
         urllib.request.urlopen = self._open
 
-    def test_newer_release_is_reported_with_its_page(self):
-        urllib.request.urlopen = answer({"tag_name": "v1.1.0", "html_url": f"https://github.com/{engine.REPO}/releases/tag/v1.1.0"})
-        self.assertEqual({"version": "1.1.0", "url": f"https://github.com/{engine.REPO}/releases/tag/v1.1.0"}, engine.check_app_update("1.0.0"))
-
-    def test_small_fix_releases_stay_silent_but_feature_releases_show(self):
-        for tag, shown in (("v1.0.1", False), ("v1.0.9", False), ("v1.1.0", True), ("v1.2.3", True), ("v2.0.0", True), ("v2", True)):
-            urllib.request.urlopen = answer({"tag_name": tag})
-            self.assertEqual(shown, engine.check_app_update("1.0.0") is not None, tag)
-        urllib.request.urlopen = answer({"tag_name": "v1.1.5"})
-        self.assertIsNone(engine.check_app_update("1.1.0"))      # already on 1.1: a later 1.1.x is only a small fix
-
-    def test_same_older_draft_and_prerelease_are_ignored(self):
-        for payload in ({"tag_name": "v1.0.0"}, {"tag_name": "v0.9.0"}, {"tag_name": "v2.0.0", "draft": True}, {"tag_name": "v2.0.0", "prerelease": True}, {}):
-            urllib.request.urlopen = answer(payload)
-            self.assertIsNone(engine.check_app_update("1.0.0"), payload)
-
-    def test_no_release_yet_or_no_internet_is_just_silence(self):
-        urllib.request.urlopen = answer(error=urllib.error.HTTPError("u", 404, "Not Found", {}, None))   # no release published yet
-        self.assertIsNone(engine.check_app_update("1.0.0"))
-        urllib.request.urlopen = answer(error=urllib.error.URLError("offline"))
-        self.assertIsNone(engine.check_app_update("1.0.0"))
-        urllib.request.urlopen = answer(error=TimeoutError())
-        self.assertIsNone(engine.check_app_update("1.0.0"))
+    def test_good_answer_and_silent_failures(self):
+        urllib.request.urlopen = answer({"tag_name": "v9.0", "html_url": PAGE})
+        self.assertEqual("9.0", engine.fetch_latest()["version"])
+        for err in (urllib.error.HTTPError("u", 404, "Not Found", {}, None), urllib.error.URLError("offline"), TimeoutError()):
+            urllib.request.urlopen = answer(error=err)
+            self.assertIsNone(engine.fetch_latest())
+        urllib.request.urlopen = lambda req, timeout=None: FakeResponse(b"<html>")
+        self.assertIsNone(engine.fetch_latest())
 
 
 class WhatThePageMayAsk(unittest.TestCase):
     def setUp(self):
         self.api = app.Api()
-        self._check, self._open = engine.check_app_update, app.webbrowser.open
-        engine.check_app_update = lambda current: {"version": "1.1.0", "url": f"https://github.com/{engine.REPO}/releases/tag/v1.1.0"}
+        self.api.set_pref("check_updates", True)
+        self.api._prefs.set("update_checked", 0)
+        self.api._prefs.set("update_latest", None)
+        self._fetch, self._open = engine.fetch_latest, app.webbrowser.open
+        self.calls = 0
+
+        def fake():
+            self.calls += 1
+            return {"version": "99.0", "url": PAGE}
+        engine.fetch_latest = fake
 
     def tearDown(self):
-        engine.check_app_update, app.webbrowser.open = self._check, self._open
+        engine.fetch_latest, app.webbrowser.open = self._fetch, self._open
 
-    def test_a_dismissed_version_is_not_shown_again_but_a_newer_one_is(self):
-        self.assertEqual("1.1.0", self.api.check_app_update()["version"])
-        self.api.dismiss_update("1.1.0")
-        self.assertIsNone(self.api.check_app_update())
-        engine.check_app_update = lambda current: {"version": "1.2.0", "url": f"https://github.com/{engine.REPO}/releases/latest"}
-        self.assertEqual("1.2.0", self.api.check_app_update()["version"])
+    def test_newer_release_sets_the_dot_and_is_remembered(self):
+        u = self.api.check_app_update()
+        self.assertTrue(u["newer"])
+        self.assertEqual(("99.0", PAGE), (u["version"], u["url"]))
+        self.assertTrue(self.api.update_info()["newer"])     # still known without asking again
 
-    def test_the_setting_switches_it_off_completely(self):
+    def test_at_most_once_every_12_hours(self):
+        self.api.check_app_update()
+        self.api.check_app_update()
+        self.assertEqual(1, self.calls)
+        self.api._prefs.set("update_checked", time.time() - engine.CHECK_EVERY - 5)
+        self.api.check_app_update()
+        self.assertEqual(2, self.calls)
+
+    def test_failure_does_not_save_the_check_time(self):
+        engine.fetch_latest = lambda: None
+        self.api.check_app_update()
+        self.assertEqual(0, self.api._prefs.get("update_checked"))
+
+    def test_dot_clears_only_when_installed_catches_up(self):
+        self.api._prefs.set("update_latest", {"version": app.APP_VERSION, "url": PAGE})
+        self.assertFalse(self.api.update_info()["newer"])
+
+    def test_setting_off_means_no_check_no_dot_but_the_button_still_works(self):
+        self.api.check_app_update()
         self.api.set_pref("check_updates", False)
-        engine.check_app_update = lambda current: self.fail("must not ask GitHub when the setting is off")
-        self.assertIsNone(self.api.check_app_update())
+        engine.fetch_latest = lambda: self.fail("must not ask GitHub when the setting is off")
+        self.api._prefs.set("update_checked", 0)
+        u = self.api.check_app_update()
+        self.assertFalse(u["newer"])
+        self.assertEqual(engine.RELEASES_PAGE, u["url"])
 
     def test_only_this_repository_can_be_opened(self):
         opened = []
         app.webbrowser.open = opened.append
-        self.api.open_url(f"https://github.com/{engine.REPO}/releases/latest")
-        self.api.open_url("https://example.com/")
-        self.api.open_url("https://github.com/someone-else/repo")
-        file_url = "file:///C:/Windows/System32/calc.exe"
-        self.api.open_url(file_url)
-        self.assertEqual([f"https://github.com/{engine.REPO}/releases/latest"], opened)
+        good = f"https://github.com/{engine.REPO}/releases/latest"
+        for u in (good, "https://example.com/", "https://github.com/someone-else/repo", f"https://github.com/{engine.REPO}evil/x", "file:///C:/Windows/System32/calc.exe"):
+            self.api.open_url(u)
+        self.assertEqual([good], opened)
 
 
 if __name__ == "__main__":

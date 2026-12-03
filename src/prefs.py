@@ -17,9 +17,10 @@ def defaults():
         "dir_gif": winutil.known_folder("Pictures", winutil.APP_NAME),
         "sub_lang": "en", "auto_subs": True, "embed_subs": True,
         "simul": 3, "fragments": 4, "rate_limit": "", "retries": 10, "proxy": "", "force_ipv4": False,
-        "nightly": False, "dark": True, "notify": True, "clip": True, "sidebar_collapsed": False, "check_updates": True, "update_dismissed": "",
+        "nightly": False, "dark": True, "notify": True, "clip": True, "sidebar_collapsed": False, "check_updates": True,
+        "accounts": [], "accounts_warned": False,      # who is connected (never a cookie) and whether the ban warning was confirmed
         # bookkeeping
-        "last_update": 0,
+        "last_update": 0, "update_checked": 0, "update_latest": None,     # when GitHub was last asked, and what it answered {version, url}
     }
 
 
